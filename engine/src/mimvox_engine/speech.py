@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from . import gpu_fallback
 from .i18n import t
 from .registry import EngineError
 from .workerproc import WorkerCancelled, WorkerClient, WorkerDied, WorkerError, child_env, isolated
@@ -64,6 +65,10 @@ class SpeechError(Exception):
 Progress = Callable[[str, float], None]
 
 
+def _on_cpu(params: dict[str, Any]) -> dict[str, Any]:
+    return {"allow_cuda": False, **({"gpu": None} if "gpu" in params else {})}
+
+
 class SpeechWorker:
     def __init__(self, models_root: str | Path, allow_cuda: bool) -> None:
         self.models_root = models_root
@@ -94,9 +99,12 @@ class SpeechWorker:
         timeout: float = OP_TIMEOUT_S,
         start: bool = True,
     ) -> dict[str, Any]:
-        """Cancel by cancelling the awaiting task."""
+        """Cancel by cancelling the awaiting task. An op the Intel GPU fails runs again on the processor, where
+        speech stays for the session."""
         params = dict(params or {})
         params.setdefault("allow_cuda", self.allow_cuda)
+        if gpu_fallback.on_cpu(gpu_fallback.SPEECH):
+            params.update(_on_cpu(params))
         cb = None
         if progress is not None:
 
@@ -104,7 +112,15 @@ class SpeechWorker:
                 progress(str(p.get("stage")), float(p.get("pct", 0.0)))
 
         try:
-            return await self.client.call(op, params, cb, timeout=timeout, start=start)
+            try:
+                return await self.client.call(op, params, cb, timeout=timeout, start=start)
+            except WorkerError as exc:
+                on_gpu = bool(params.get("allow_cuda") or params.get("gpu"))
+                if not on_gpu or not gpu_fallback.speech_failed("xpu", exc):
+                    raise
+                gpu_fallback.fall_back(gpu_fallback.SPEECH, f"{op}: {exc.english}")
+                await self.client.stop()
+                return await self.client.call(op, {**params, **_on_cpu(params)}, cb, timeout=timeout, start=start)
         except WorkerCancelled:
             raise Cancelled from None
         except WorkerError as exc:
@@ -172,7 +188,8 @@ class SpeechWorker:
         return await self.request("separate_vocals", params, progress, timeout=OP_TIMEOUT_S + 3.0 * seconds)
 
     async def denoise(self, audio: str | Path, out: str | Path, seconds: float, gpu: str | None) -> dict[str, Any]:
-        """``gpu`` "cuda" or "mps", or None for the CPU; on a CPU the realtime checkpoint takes about 3 s a second."""
+        """``gpu`` a torch device ("cuda", "xpu", "mps"), or None for the CPU; on a CPU the realtime checkpoint takes
+        about 3 s a second."""
         params = {"audio": audio, "out": out, "gpu": gpu}
         return await self.request("denoise", params, timeout=OP_TIMEOUT_S + 6.0 * seconds)
 
@@ -207,7 +224,7 @@ def get(runtime: dict[str, Any], data_root: str | Path) -> SpeechWorker:
     if _WORKER is None:
         from . import config
 
-        _WORKER = SpeechWorker(Path(data_root) / "runtime" / "models", config.backend(runtime) == "cuda")
+        _WORKER = SpeechWorker(Path(data_root) / "runtime" / "models", config.gpu(runtime))
     return _WORKER
 
 
